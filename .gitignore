@@ -1,21 +1,50 @@
+
 # Python
 __pycache__/
 *.py[cod]
 
-# Virtual environment
+# Python virtual environments
 .venv/
+.venv*/
 venv/
+.venv-nafrec-test/
+.venv-trocr/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
 
 # PyCharm
 .idea/
 
-# Environment variables and secrets
-.env
+# Node.js
+node_modules/
+dist/
+
+# User uploads and personal data
+backend/uploads/
+backend/test_images/
+backend/data/
+
+# Test datasets and outputs
+backend/test_outputs/
+backend/ocr_tests/dataset/
+
+# Downloaded models and training outputs
+backend/ocr_tests/models/
+backend/ocr_tests/offload/
+backend/ocr_tests/qwen_lora_output/
+
+# Generated test images
+backend/grid_removed.jpg
+backend/line_detection_result.jpg
+backend/segmentation_result.jpg
 
 # Temporary files
 *.log
 .DS_Store
+Thumbs.db
 
-# Node
-node_modules/
-dist/
+# Local backup files
+backend/main_backup.py
