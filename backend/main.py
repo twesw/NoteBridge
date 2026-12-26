@@ -2,11 +2,13 @@
 import asyncio
 import base64
 import json
+import re
 import traceback
 import urllib.request
 import urllib.error
 import uuid
 
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
@@ -15,6 +17,23 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from PIL import Image
+
+try:
+    from backend.assistant import (
+        AssistantRequest,
+        AssistantResponse,
+        OllamaError,
+        AssistantResponseError,
+        answer_question,
+    )
+except ImportError:
+    from assistant import (
+        AssistantRequest,
+        AssistantResponse,
+        OllamaError,
+        AssistantResponseError,
+        answer_question,
+    )
 
 
 # =========================================================
@@ -117,6 +136,13 @@ def ollama_request(payload):
             timeout=300
         ) as response:
             raw_body = response.read().decode("utf-8")
+
+    except urllib.error.HTTPError as e:
+        error_body = e.read().decode("utf-8", errors="replace")
+        raise RuntimeError(
+            f"Ollama вернула HTTP {e.code}: {error_body} "
+            f"(endpoint: {OLLAMA_URL})"
+        ) from e
 
     except urllib.error.URLError as e:
         raise RuntimeError(
@@ -234,7 +260,8 @@ def run_qwen_ocr(image_path):
         "stream": False,
         "options": {
             "temperature": 0,
-            "num_predict": 4096
+            "num_predict": 4096,
+            "repeat_penalty": 1.05
         }
     }
 
@@ -259,6 +286,321 @@ def run_qwen_ocr(image_path):
     )
 
     return recognized_text.strip()
+
+
+# =========================================================
+# OCR QUALITY CHECK
+# =========================================================
+
+OCR_PROMPT_INSTRUCTION_PHRASES = (
+    "ты — система распознавания рукописных учебных материалов",
+    "главное правило",
+    "сначала определи визуальную структуру",
+    "сохраняй исходный порядок элементов",
+    "особое внимание таблицам",
+    "если на изображении есть таблица",
+    "не исправляй содержание",
+    "не пересказывай текст",
+    "не сокращай записи",
+    "верни только распознанное содержимое",
+    "без вступления, пояснений и комментариев",
+    "не заменяй похожие символы догадками",
+    "не добавляй выдуманные значения",
+)
+
+OCR_SERVICE_PATTERNS = tuple(
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in (
+        r"к\s+сожалению[,\s]+(?:я|модель|но)\b[^.!?\n]{0,160}",
+        r"(?:я\s+)?не\s+могу\s+(?:распознать|прочитать|разобрать|увидеть|определить|обработать)[^.!?\n]{0,160}",
+        r"я\s+не\s+могу\s+помочь[^.!?\n]{0,160}",
+        r"(?:на\s+)?(?:изображении|фото|фотографии|снимке)\s+(?:нет|не\s+видно|отсутствует)\s+(?:текста|содержимого|записей|рукописного\s+текста)",
+        r"изображение\s+не\s+(?:загружено|прикреплено|получено|отображается)",
+        r"не\s+вижу\s+(?:изображени|картинк|фото)",
+        r"не\s+вижу\s+(?:текста|записей)\s+на\s+(?:изображении|фото)",
+        r"на\s+(?:изображении|фото|фотографии|снимке)\s+(?:представлен|изображен|показан|запечатлен)[^.!?\n]{0,160}",
+        r"(?:данное|это)\s+изображение\s+(?:содержит|показывает|представляет)[^.!?\n]{0,160}",
+        r"я\s+вижу\s+на\s+(?:изображении|фото|фотографии|снимке)[^.!?\n]{0,160}",
+        r"(?:предоставьте|прикрепите|загрузите)\s+(?:более\s+четкое\s+|четкое\s+)?(?:изображение|фото|картинку|снимок)",
+        r"пожалуйста[,\s]+(?:загрузите|предоставьте|прикрепите)[^.!?\n]{0,100}",
+        r"я\s+не\s+имею\s+доступа\s+к\s+(?:изображению|фото)",
+        r"я\s*[-—]?\s*(?:искусственный\s+интеллект|языковая\s+модель|ии|ai)\b",
+        r"как\s+(?:ии|ai|языковая\s+модель)[,\s]",
+        r"вот\s+(?:распознанный|извлеченный)\s+текст[^.!?\n]{0,60}",
+        r"результат\s+распознавания\s*:",
+        r"надеюсь[,\s]+это\s+поможет",
+        r"если\s+вам\s+(?:нужна|потребуется)\s+помощь[^.!?\n]{0,100}",
+        r"\bi\s+(?:cannot|can't)\s+(?:read|recognize|recognise|see|process)\b[^.!?\n]{0,120}",
+        r"\bi\s+am\s+unable\s+to\b[^.!?\n]{0,120}",
+        r"\bas\s+an?\s+(?:ai|language\s+model)\b",
+        r"\bplease\s+(?:provide|upload|attach)\b[^.!?\n]{0,120}",
+        r"\bi\s+do\s+not\s+have\s+access\s+to\s+the\s+image\b",
+        r"\bno\s+text\s+(?:is\s+)?(?:visible|found)\b",
+        r"\bi['’]m\s+sorry\b[^.!?\n]{0,120}",
+    )
+)
+
+
+def _normalize_ocr_line(line):
+    line = line.lower().replace("ё", "е")
+    line = re.sub(r"[`*_~#>|]+", " ", line)
+    line = re.sub(r"\s+", " ", line)
+    return line.strip(" .,:;!?-—–")
+
+
+def _merge_text_spans(spans):
+    merged = []
+
+    for start, end in sorted(spans):
+        if not merged or start > merged[-1][1]:
+            merged.append([start, end])
+        else:
+            merged[-1][1] = max(merged[-1][1], end)
+
+    return merged
+
+
+def check_ocr_quality(recognized_text, image_path=None):
+    """
+    Базовая диагностика результата OCR.
+
+    Функция не меняет распознанный текст, а возвращает структурированный
+    статус: ok, warning или failed.
+    """
+
+    if not isinstance(recognized_text, str) or not recognized_text.strip():
+        return {
+            "status": "failed",
+            "reasons": ["empty_text"],
+            "details": {
+                "text_chars": len(recognized_text) if isinstance(recognized_text, str) else 0,
+                "non_whitespace_chars": 0,
+                "line_count": 0,
+            },
+        }
+
+    non_empty_lines = [
+        line.strip()
+        for line in recognized_text.splitlines()
+        if line.strip()
+    ]
+    normalized_text = _normalize_ocr_line(recognized_text)
+    non_whitespace_chars = len(re.sub(r"\s+", "", recognized_text))
+    reason_groups = {"failed": [], "warning": []}
+    details = {
+        "text_chars": len(recognized_text),
+        "non_whitespace_chars": non_whitespace_chars,
+        "line_count": len(non_empty_lines),
+    }
+
+    # 1. Шаблонные примеры и фразы из OCR-промпта.
+    template_rows = []
+    template_hit_lines = 0
+
+    for line in non_empty_lines:
+        normalized_line = _normalize_ocr_line(line)
+
+        if "столбец 1" in normalized_line and "столбец 2" in normalized_line:
+            template_rows.append("column_example")
+        elif "значение a" in normalized_line and "значение b" in normalized_line:
+            template_rows.append("value_ab_example")
+        elif "значение c" in normalized_line and "значение d" in normalized_line:
+            template_rows.append("value_cd_example")
+
+        if (
+            ("столбец 1" in normalized_line and "столбец 2" in normalized_line)
+            or ("значение a" in normalized_line and "значение b" in normalized_line)
+            or ("значение c" in normalized_line and "значение d" in normalized_line)
+            or any(phrase in normalized_line for phrase in OCR_PROMPT_INSTRUCTION_PHRASES)
+        ):
+            template_hit_lines += 1
+
+    instruction_hits = [
+        phrase
+        for phrase in OCR_PROMPT_INSTRUCTION_PHRASES
+        if phrase in normalized_text
+    ]
+    template_line_share = round(
+        template_hit_lines / len(non_empty_lines),
+        3
+    ) if non_empty_lines else 0.0
+
+    details.update({
+        "template_example_rows": len(template_rows),
+        "template_instruction_phrases": len(instruction_hits),
+        "template_line_share": template_line_share,
+        "template_matches": template_rows,
+        "instruction_matches": instruction_hits,
+    })
+
+    if (
+        len(template_rows) >= 2
+        or len(instruction_hits) >= 2
+        or (
+            template_hit_lines >= 2
+            and template_line_share >= 0.5
+        )
+    ):
+        reason_groups["failed"].append("prompt_template_echo")
+    elif template_rows or instruction_hits:
+        reason_groups["warning"].append("prompt_template_fragment")
+
+    # 2. Большие повторяющиеся фрагменты текста.
+    line_counts = Counter(
+        normalized
+        for normalized in (_normalize_ocr_line(line) for line in non_empty_lines)
+        if len(normalized) >= 20
+    )
+    max_line_repetitions = max(line_counts.values(), default=0)
+    duplicated_line_chars = sum(
+        len(line) * count
+        for line, count in line_counts.items()
+        if count >= 2
+    )
+    duplicated_line_share = round(
+        min(1.0, duplicated_line_chars / max(1, non_whitespace_chars)),
+        3
+    )
+
+    words = re.findall(r"[a-zа-я0-9]+", normalized_text)
+    max_block_repetitions = 0
+    repeated_block_share = 0.0
+    ngram_size = 5
+
+    if len(words) >= ngram_size * 2:
+        gram_counts = Counter(
+            tuple(words[index:index + ngram_size])
+            for index in range(len(words) - ngram_size + 1)
+        )
+
+        for gram, count in gram_counts.items():
+            if count < 2:
+                continue
+
+            phrase = " ".join(gram)
+
+            if len(phrase) < 30:
+                continue
+
+            share = min(
+                1.0,
+                (len(phrase) * (count - 1)) / max(1, non_whitespace_chars)
+            )
+
+            if count > max_block_repetitions:
+                max_block_repetitions = count
+
+            if share > repeated_block_share:
+                repeated_block_share = share
+
+    repeated_block_share = round(repeated_block_share, 3)
+
+    details.update({
+        "max_line_repetitions": max_line_repetitions,
+        "duplicated_line_share": duplicated_line_share,
+        "max_block_repetitions": max_block_repetitions,
+        "repeated_block_share": repeated_block_share,
+    })
+
+    if (
+        max_line_repetitions >= 4
+        or (max_line_repetitions >= 2 and duplicated_line_share >= 0.5)
+        or (max_block_repetitions >= 3 and repeated_block_share >= 0.35)
+        or (max_block_repetitions >= 2 and repeated_block_share >= 0.6)
+    ):
+        reason_groups["failed"].append("repetition_detected")
+    elif (
+        max_line_repetitions >= 2
+        or (max_block_repetitions >= 2 and repeated_block_share >= 0.15)
+    ):
+        reason_groups["warning"].append("repeated_fragments")
+
+    # 3. Служебные пояснения или отказ вместо распознанного текста.
+    search_text = recognized_text.lower().replace("ё", "е")
+    service_spans = []
+
+    for pattern in OCR_SERVICE_PATTERNS:
+        for match in pattern.finditer(search_text):
+            service_spans.append(match.span())
+
+    service_spans = _merge_text_spans(service_spans)
+    service_matches = len(service_spans)
+    service_coverage = 0.0
+    residual_alnum_chars = 0
+
+    if service_spans:
+        masked = bytearray(len(recognized_text))
+
+        for start, end in service_spans:
+            masked[start:end] = b"\x01" * (end - start)
+
+        matched_chars = sum(end - start for start, end in service_spans)
+        service_coverage = round(matched_chars / max(1, len(recognized_text)), 3)
+        residual_alnum_chars = sum(
+            1
+            for index, char in enumerate(recognized_text)
+            if not masked[index] and char.isalnum()
+        )
+
+    details.update({
+        "service_phrase_matches": service_matches,
+        "service_coverage": service_coverage,
+        "residual_alnum_chars": residual_alnum_chars,
+    })
+
+    if service_spans and (
+        residual_alnum_chars < 20
+        or service_coverage >= 0.7
+    ):
+        reason_groups["failed"].append("service_explanation")
+    elif service_spans:
+        reason_groups["warning"].append("service_phrases")
+
+    # 4. Подозрительно короткий ответ относительно изображения и промпта.
+    # Текущий OCR-промпт подробный и требует полного текста, поэтому порог
+    # масштабируется по площади изображения. Это только предупреждение.
+    min_expected_chars = None
+
+    if image_path is not None:
+        try:
+            with Image.open(image_path) as image:
+                width, height = image.size
+
+            pixel_count = width * height
+            min_expected_chars = max(
+                30,
+                min(180, round(pixel_count / 8000))
+            )
+            details.update({
+                "image_width": width,
+                "image_height": height,
+                "image_megapixels": round(pixel_count / 1_000_000, 2),
+                "short_text_threshold_chars": min_expected_chars,
+            })
+
+            if non_whitespace_chars < min_expected_chars:
+                reason_groups["warning"].append("short_text_for_image")
+        except Exception:
+            details["image_readable"] = False
+    else:
+        details["image_readable"] = False
+
+    if reason_groups["failed"]:
+        status = "failed"
+        reasons = reason_groups["failed"] + reason_groups["warning"]
+    elif reason_groups["warning"]:
+        status = "warning"
+        reasons = reason_groups["warning"]
+    else:
+        status = "ok"
+        reasons = []
+
+    return {
+        "status": status,
+        "reasons": list(dict.fromkeys(reasons)),
+        "details": details,
+    }
+
 
 # =========================================================
 # SUBJECTS PARSING
@@ -377,8 +719,11 @@ def run_qwen_processing(recognized_text, subjects):
 
 Используй LaTeX:
 
-- Для формул внутри предложения: $...$
-- Для отдельных формул: $$...$$
+- Для формул внутри предложения используй $...$.
+- Для отдельных формул обязательно используй $$...$$.
+- Никогда не удаляй математические ограничители.
+- Не оставляй отдельные формулы в виде голого LaTeX без ограничителей.
+- Сохраняй команды \frac, \sqrt, \cdot и другие LaTeX-команды.
 
 Примеры оформления:
 
@@ -1078,6 +1423,15 @@ async def upload_file(
     except Exception as e:
 
         ocr_error = f"Ошибка изображения: {e}"
+        ocr_quality = {
+            "status": "failed",
+            "reasons": ["image_validation_error"],
+            "details": {
+                "text_chars": 0,
+                "non_whitespace_chars": 0,
+                "line_count": 0,
+            },
+        }
 
         return {
             "photo_id": photo_id,
@@ -1090,6 +1444,7 @@ async def upload_file(
             "suggested_subject": None,
             "processing_error": None,
             "ocr_error": ocr_error,
+            "ocr_quality": ocr_quality,
             "paddle_result": None
         }
 
@@ -1106,6 +1461,18 @@ async def upload_file(
             file_path
         )
 
+        ocr_quality = await asyncio.to_thread(
+            check_ocr_quality,
+            recognized_text,
+            file_path
+        )
+
+        print(
+            "OCR QUALITY:",
+            json.dumps(ocr_quality, ensure_ascii=False),
+            flush=True
+        )
+
         processed_text = recognized_text
 
         print("OCR FINISHED", flush=True)
@@ -1113,6 +1480,21 @@ async def upload_file(
     except Exception as e:
 
         ocr_error = str(e)
+        ocr_quality = {
+            "status": "failed",
+            "reasons": ["ocr_error"],
+            "details": {
+                "text_chars": 0,
+                "non_whitespace_chars": 0,
+                "line_count": 0,
+            },
+        }
+
+        print(
+            "OCR QUALITY:",
+            json.dumps(ocr_quality, ensure_ascii=False),
+            flush=True
+        )
 
         print("OCR ERROR:", repr(e), flush=True)
         traceback.print_exc()
@@ -1186,5 +1568,50 @@ async def upload_file(
         "suggested_subject": suggested_subject,
         "processing_error": processing_error,
         "ocr_error": ocr_error,
+        "ocr_quality": ocr_quality,
         "paddle_result": paddle_result
     }
+
+
+# =========================================================
+# AI ASSISTANT
+# =========================================================
+
+@app.post("/assistant/chat", response_model=AssistantResponse)
+async def assistant_chat(request: AssistantRequest):
+
+    try:
+
+        print("ASSISTANT REQUEST RECEIVED", flush=True)
+
+        return await asyncio.to_thread(answer_question, request)
+
+    except OllamaError as error:
+
+        print("ASSISTANT OLLAMA ERROR:", repr(error), flush=True)
+        traceback.print_exc()
+
+        raise HTTPException(
+            status_code=503,
+            detail=f"AI-ассистент временно недоступен: {error}"
+        ) from error
+
+    except AssistantResponseError as error:
+
+        print("ASSISTANT RESPONSE ERROR:", repr(error), flush=True)
+        traceback.print_exc()
+
+        raise HTTPException(
+            status_code=502,
+            detail=f"AI-ассистент вернул некорректный ответ: {error}"
+        ) from error
+
+    except Exception as error:
+
+        print("ASSISTANT ERROR:", repr(error), flush=True)
+        traceback.print_exc()
+
+        raise HTTPException(
+            status_code=500,
+            detail="Внутренняя ошибка AI-ассистента"
+        ) from error

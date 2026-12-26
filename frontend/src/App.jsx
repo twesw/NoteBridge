@@ -7,6 +7,7 @@ import "katex/dist/katex.min.css";
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import "./App.css";
+import { getOcrQualityView } from "./ocrQuality";
 
 const API = "http://127.0.0.1:8002";
 
@@ -24,6 +25,31 @@ function getId(item) {
 function getPhotoUrl(url) {
   if (!url) return "";
   return url.startsWith("http") ? url : `${API}${url}`;
+}
+
+function OcrQualityBlock({ quality }) {
+  const view = getOcrQualityView(quality);
+
+  if (!view) return null;
+
+  return (
+    <div
+      className={`ocr-quality ocr-quality-${view.status}`}
+      role={view.status === "failed" ? "alert" : "status"}
+    >
+      <strong className="ocr-quality-title">{view.title}</strong>
+
+      {view.explanations.length > 0 && (
+        <ul className="ocr-quality-reasons">
+          {view.explanations.map((explanation) => (
+            <li key={explanation}>{explanation}</li>
+          ))}
+        </ul>
+      )}
+
+      {view.note && <p className="ocr-quality-note">{view.note}</p>}
+    </div>
+  );
 }
 
 async function apiRequest(path, options = {}) {
@@ -79,7 +105,13 @@ function App() {
   const [recognizedText, setRecognizedText] = useState("");
   const [suggestedSubject, setSuggestedSubject] = useState(null);
   const [processingError, setProcessingError] = useState("");
+  const [ocrQuality, setOcrQuality] = useState(null);
   const [previewPhoto, setPreviewPhoto] = useState(null);
+
+  const [assistantMessages, setAssistantMessages] = useState([]);
+  const [assistantInput, setAssistantInput] = useState("");
+  const [assistantLoading, setAssistantLoading] = useState(false);
+  const [assistantError, setAssistantError] = useState("");
 
   const [form, setForm] = useState({
     title: "",
@@ -103,6 +135,8 @@ function App() {
   const [photoToDelete, setPhotoToDelete] = useState(null);
 
   const fileInputRef = useRef(null);
+  const assistantRequestIdRef = useRef(0);
+  const assistantEndRef = useRef(null);
 
   const loadData = async () => {
     setLoading(true);
@@ -183,6 +217,12 @@ function App() {
     };
   }, [previewPhoto]);
 
+  useEffect(() => {
+    if (page !== "assistant") return;
+
+    assistantEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [page, assistantMessages, assistantLoading]);
+
   const subjectMaterials = useMemo(() => {
     if (!selectedSubject) return [];
 
@@ -197,6 +237,7 @@ function App() {
     setRecognizedText("");
     setSuggestedSubject(null);
     setProcessingError("");
+    setOcrQuality(null);
 
     setForm({
       title: "",
@@ -227,6 +268,7 @@ function App() {
     setRecognizedText(material.recognized_text || "");
     setSuggestedSubject(null);
     setProcessingError("");
+    setOcrQuality(null);
 
     setForm({
       title: material.title || "",
@@ -250,6 +292,7 @@ function App() {
     setSuccess("");
     setSuggestedSubject(null);
     setProcessingError("");
+    setOcrQuality(null);
 
     try {
       const formData = new FormData();
@@ -284,6 +327,7 @@ function App() {
       setProcessingError(
         data.processing_error || data.ocr_error || ""
       );
+      setOcrQuality(data.ocr_quality ?? null);
 
       setForm((current) => ({
         ...current,
@@ -403,6 +447,84 @@ function App() {
     }
   };
 
+  const sendAssistantMessage = async (event) => {
+    if (event) event.preventDefault();
+
+    const message = assistantInput.trim();
+
+    if (!message || assistantLoading) return;
+
+    const history = assistantMessages.slice(-8).map((item) => ({
+      role: item.role,
+      content: item.content,
+    }));
+
+    const requestId = assistantRequestIdRef.current + 1;
+    assistantRequestIdRef.current = requestId;
+
+    setAssistantMessages((current) => [
+      ...current,
+      { role: "user", content: message },
+    ]);
+    setAssistantInput("");
+    setAssistantError("");
+    setAssistantLoading(true);
+
+    try {
+      const data = await apiRequest("/assistant/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message, history }),
+      });
+
+      if (assistantRequestIdRef.current !== requestId) return;
+
+      setAssistantMessages((current) => [
+        ...current,
+        {
+          role: "assistant",
+          content: data.answer || "",
+          sources: Array.isArray(data.sources) ? data.sources : [],
+          insufficientInformation: Boolean(data.insufficient_information),
+        },
+      ]);
+    } catch (err) {
+      if (assistantRequestIdRef.current !== requestId) return;
+
+      setAssistantError(
+        `Не удалось получить ответ ассистента: ${err.message}`
+      );
+    } finally {
+      if (assistantRequestIdRef.current === requestId) {
+        setAssistantLoading(false);
+      }
+    }
+  };
+
+  const startNewAssistantDialog = () => {
+    assistantRequestIdRef.current += 1;
+    setAssistantMessages([]);
+    setAssistantInput("");
+    setAssistantError("");
+    setAssistantLoading(false);
+  };
+
+  const openAssistantSource = (source) => {
+    const material = materials.find(
+      (item) => getId(item) === source.id
+    );
+
+    if (!material) {
+      setAssistantError(
+        "Материал-источник не найден. Возможно, он был удалён."
+      );
+      return;
+    }
+
+    setAssistantError("");
+    openEditMaterial(material);
+  };
+
   const addSubject = (event) => {
     event.preventDefault();
 
@@ -509,6 +631,13 @@ if (!confirmed) return;
             onClick={() => navigate("archive")}
           >
             <span>▧</span> Архив фотографий
+          </button>
+
+          <button
+            className={page === "assistant" ? "nav-link active" : "nav-link"}
+            onClick={() => navigate("assistant")}
+          >
+            <span>💬</span> AI-ассистент
           </button>
         </nav>
 
@@ -936,6 +1065,8 @@ if (!confirmed) return;
                       </p>
                     )}
 
+                    <OcrQualityBlock quality={ocrQuality} />
+
                     <label>
                       Текст конспекта
                       <textarea
@@ -1033,6 +1164,181 @@ if (!confirmed) return;
                       ))}
                     </div>
                   )}
+                </section>
+              )}
+
+              {page === "assistant" && (
+                <section className="page-section assistant-page">
+                  <div className="section-heading assistant-heading">
+                    <div>
+                      <h1>AI-ассистент</h1>
+                      <p>
+                        Вопросы по твоим сохранённым конспектам
+                      </p>
+                    </div>
+
+                    {(assistantMessages.length > 0 ||
+                      assistantLoading) && (
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        onClick={startNewAssistantDialog}
+                      >
+                        + Новый диалог
+                      </button>
+                    )}
+                  </div>
+
+                  <p className="assistant-info">
+                    Ассистент отвечает только по материалам твоей личной
+                    библиотеки и указывает использованные конспекты.
+                    Если информации недостаточно, он сообщит об этом.
+                  </p>
+
+                  {assistantError && (
+                    <div className="notice error-notice">
+                      {assistantError}
+                      <button
+                        type="button"
+                        onClick={() => setAssistantError("")}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  )}
+
+                  {assistantMessages.length === 0 &&
+                  !assistantLoading ? (
+                    <div className="assistant-empty">
+                      <span>💬</span>
+                      <h3>Начни диалог</h3>
+                      <p>
+                        Задай вопрос по своим конспектам — например,
+                        о теме, формуле или определении из сохранённых
+                        материалов.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="assistant-chat">
+                      {assistantMessages.map((message, index) => (
+                        <div
+                          className={`assistant-message ${message.role}`}
+                          key={`${message.role}-${index}`}
+                        >
+                          <div className="assistant-message-bubble">
+                            {message.role === "assistant" ? (
+                              <div className="assistant-message-text">
+                                <ReactMarkdown
+                                  remarkPlugins={[remarkGfm, remarkMath]}
+                                  rehypePlugins={[rehypeKatex]}
+                                >
+                                  {message.content}
+                                </ReactMarkdown>
+                              </div>
+                            ) : (
+                              <p className="assistant-user-text">
+                                {message.content}
+                              </p>
+                            )}
+                          </div>
+
+                          {message.role === "assistant" &&
+                            message.sources?.length > 0 && (
+                              <div className="assistant-sources">
+                                <span className="assistant-sources-title">
+                                  Источники
+                                </span>
+
+                                <div className="assistant-source-grid">
+                                  {message.sources.map((source) => (
+                                    <button
+                                      type="button"
+                                      className="assistant-source-card"
+                                      key={source.id}
+                                      onClick={() =>
+                                        openAssistantSource(source)
+                                      }
+                                    >
+                                      <strong>
+                                        {source.title || "Без названия"}
+                                      </strong>
+
+                                      {(source.subject ||
+                                        source.period) && (
+                                        <span className="assistant-source-meta">
+                                          {[
+                                            source.subject,
+                                            source.period,
+                                          ]
+                                            .filter(Boolean)
+                                            .join(" · ")}
+                                        </span>
+                                      )}
+
+                                      {source.snippet && (
+                                        <span className="assistant-source-snippet">
+                                          {source.snippet}
+                                        </span>
+                                      )}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+                        </div>
+                      ))}
+
+                      {assistantLoading && (
+                        <div className="assistant-message assistant">
+                          <div className="assistant-message-bubble assistant-loading-bubble">
+                            <span className="assistant-loading-dot" />
+                            <span className="assistant-loading-dot" />
+                            <span className="assistant-loading-dot" />
+                          </div>
+                        </div>
+                      )}
+
+                      <div ref={assistantEndRef} />
+                    </div>
+                  )}
+
+                  <form
+                    className="assistant-composer"
+                    onSubmit={sendAssistantMessage}
+                  >
+                    <textarea
+                      value={assistantInput}
+                      onChange={(event) =>
+                        setAssistantInput(event.target.value)
+                      }
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter" && !event.shiftKey) {
+                          event.preventDefault();
+
+                          if (
+                            assistantInput.trim() &&
+                            !assistantLoading
+                          ) {
+                            sendAssistantMessage();
+                          }
+                        }
+                      }}
+                      placeholder="Например: объясни тему из моего конспекта..."
+                      rows={2}
+                      maxLength={4000}
+                    />
+
+                    <button
+                      type="submit"
+                      disabled={
+                        assistantLoading || !assistantInput.trim()
+                      }
+                    >
+                      {assistantLoading
+                        ? "Думаю..."
+                        : "Отправить"}
+                    </button>
+                  </form>
                 </section>
               )}
             </>
